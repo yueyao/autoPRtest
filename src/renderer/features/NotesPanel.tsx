@@ -6,11 +6,13 @@ type Props = {
   notes: Note[];
   disabled: boolean;
   onCreate: (title: string) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
 };
 
-export function NotesPanel({ notes, disabled, onCreate }: Props) {
+export function NotesPanel({ notes, disabled, onCreate, onDelete }: Props) {
   const [title, setTitle] = useState("");
   const [pending, setPending] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -25,6 +27,19 @@ export function NotesPanel({ notes, disabled, onCreate }: Props) {
       setError("添加失败，请重试。");
     } finally {
       setPending(false);
+    }
+  }
+
+  async function remove(id: string) {
+    if (disabled || deletingId) return;
+    setDeletingId(id);
+    setError("");
+    try {
+      await onDelete(id);
+    } catch {
+      setError("删除失败，请重试。");
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -43,7 +58,20 @@ export function NotesPanel({ notes, disabled, onCreate }: Props) {
       </form>
       {error && <p role="alert">{error}</p>}
       <ul data-testid="note-list" aria-live="polite" aria-label="笔记列表">
-        {notes.map((note) => <li key={note.id}>{note.title}</li>)}
+        {notes.map((note) => (
+          <li key={note.id}>
+            <span className="note-title">{note.title}</span>
+            <button
+              type="button"
+              data-testid="note-delete-btn"
+              aria-label={`删除 ${note.title}`}
+              disabled={disabled || deletingId === note.id}
+              onClick={() => { void remove(note.id); }}
+            >
+              删除
+            </button>
+          </li>
+        ))}
       </ul>
       {!disabled && notes.length === 0 && <p className="muted">还没有笔记，从第一条开始。</p>}
     </section>

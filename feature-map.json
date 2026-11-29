@@ -3,5 +3,10 @@
     "description": "通过强类型 IPC 创建内存笔记，并在列表中显示标题。",
     "testIds": ["app-version", "note-title-input", "create-note-btn", "note-list"],
     "tests": ["tests/verify.spec.ts"]
+  },
+  "note-delete": {
+    "description": "通过强类型 IPC 删除内存笔记，并从列表中移除。",
+    "testIds": ["note-delete-btn", "note-list"],
+    "tests": ["tests/verify.spec.ts"]
   }
 }

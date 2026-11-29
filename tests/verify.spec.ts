@@ -22,9 +22,20 @@ test("note-create: create a note through the desktop UI", async ({}, testInfo) =
   try {
     const page = await app.firstWindow();
     await expect(page.getByTestId("app-version")).toHaveText(/\S+/);
-    await page.getByTestId("note-title-input").fill("验证真实 IPC 创建笔记");
-    await page.getByTestId("create-note-btn").click();
-    await expect(page.getByTestId("note-list")).toContainText("验证真实 IPC 创建笔记");
+    const input = page.getByTestId("note-title-input");
+    const createButton = page.getByTestId("create-note-btn");
+    await expect(input).toBeEnabled();
+    await expect(createButton).toBeDisabled();
+    await input.fill("   ");
+    await expect(createButton).toBeDisabled();
+    const noteTitle = "验证真实 IPC 创建笔记";
+    await input.fill(noteTitle);
+    await expect(createButton).toBeEnabled();
+    await createButton.click();
+    await expect(page.getByTestId("note-list")).toContainText(noteTitle);
+    const item = page.getByTestId("note-list").getByRole("listitem").filter({ hasText: noteTitle });
+    await item.getByTestId("note-delete-btn").click();
+    await expect(page.getByTestId("note-list")).not.toContainText(noteTitle);
     await page.screenshot({ path: testInfo.outputPath("verified-main-flow.png") });
     // Include buffered startup errors from before launch() returned.
     for (const window of app.windows()) {
