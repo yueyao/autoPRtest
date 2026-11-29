@@ -10,7 +10,7 @@ export type RendererApi = {
 
 const api: RendererApi = {
   invoke: (channel, ...args) => {
-    if (channel !== "app:getVersion" && channel !== "note:list" && channel !== "note:create") {
+    if (channel !== "app:getVersion" && channel !== "note:list" && channel !== "note:create" && channel !== "note:delete") {
       return Promise.reject(new Error("不支持的 IPC 通道。"));
     }
     return ipcRenderer.invoke(channel, ...args);

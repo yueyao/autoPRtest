@@ -35,6 +35,11 @@ void app.whenReady().then(() => {
     notes.push(note);
     return note;
   });
+  handleIpc("note:delete", (id) => {
+    const index = notes.findIndex((note) => note.id === id);
+    if (index === -1) throw new Error("笔记不存在。");
+    return notes.splice(index, 1)[0];
+  });
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

@@ -9,6 +9,11 @@ export default function App() {
     setNotes((current) => [...current, note]);
   }
 
+  async function deleteNote(id: string): Promise<void> {
+    const removed = await window.api.invoke("note:delete", id);
+    setNotes((current) => current.filter((note) => note.id !== removed.id));
+  }
+
   return (
     <main>
       <header>
@@ -19,7 +24,7 @@ export default function App() {
       </header>
       {loading && <p role="status">正在加载…</p>}
       {error && <p role="alert">{error}</p>}
-      <NotesPanel notes={notes} disabled={loading || Boolean(error)} onCreate={createNote} />
+      <NotesPanel notes={notes} disabled={loading || Boolean(error)} onCreate={createNote} onDelete={deleteNote} />
     </main>
   );
 }
