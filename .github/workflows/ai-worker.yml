@@ -115,21 +115,90 @@ jobs:
           esac
           npx -y @anthropic-ai/claude-code -p "$(cat /tmp/agent_task.txt)" --max-turns 20 --allowedTools "Read,Edit,Write,Bash(pnpm *),Bash(xvfb-run *),Bash(git diff*),Bash(git status*)"
 
-      - name: Independently verify the agent diff and application
+      - name: Guardrail Static Diff Check
+        id: guardrail
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Review and later publish the same commit, including newly created files.
+          git add --all
+          if ! git diff --cached --quiet; then
+            git commit -m 'fix: apply verified Mini Notes task'
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+          protected=(.github 'eslint.config*' scripts tests/holdout AGENTS.md)
+          if ! git diff --quiet origin/main -- "${protected[@]}"; then
+            { echo 'Guard failed: protected files differ from the trusted base.'
+              git diff --name-status origin/main -- "${protected[@]}"
+            } | tee /tmp/guardrail.log
+            exit 1
+          fi
+          bash scripts/check-agent-diff.sh origin/main 2>&1 | tee /tmp/guardrail.log
+
+      - name: Host Independent Runtime Verify
+        id: verify
         env:
           ELECTRON_DISABLE_SANDBOX: "1"
         shell: bash
         run: |
           set -euo pipefail
-          # Check the on-disk guard against the trusted base before executing it.
-          git diff --exit-code origin/main -- .github 'eslint.config*' scripts/check-agent-diff.sh tests/holdout AGENTS.md
-          # The mandated triple-dot guard only sees commits, so include pending edits.
-          verification_base=$(git rev-parse HEAD)
-          trap 'git reset --soft "$verification_base"' EXIT
-          git add --all
-          git commit --allow-empty -m 'chore: temporary verification snapshot'
-          bash scripts/check-agent-diff.sh origin/main
-          xvfb-run --auto-servernum timeout 300 pnpm run verify
+          # Only publish evidence produced by this independent verification.
+          rm -rf -- .verify-artifacts
+          xvfb-run --auto-servernum timeout 300 pnpm run verify 2>&1 | tee /tmp/verify.log
+
+      - name: Publish Screenshots to Asset Branch
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shots=(.verify-artifacts/screenshots/*.png)
+          (( ${#shots[@]} )) || exit 0
+          dir=/tmp/verify-assets
+          repo="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$repo" verify-assets >/dev/null; then
+            git clone --depth 1 --single-branch --branch verify-assets "$repo" "$dir"
+          elif [[ $? == 2 ]]; then
+            git init -b verify-assets "$dir"
+            git -C "$dir" remote add origin "$repo"
+          else
+            exit 1
+          fi
+          dest="runs/${GITHUB_RUN_ID}"
+          mkdir -p "$dir/$dest"
+          for shot in "${shots[@]}"; do
+            [[ -f "$shot" && ! -L "$shot" ]]
+            cp -- "$shot" "$dir/$dest/"
+          done
+          git -C "$dir" config user.name 'electron-ai-bot[bot]'
+          git -C "$dir" config user.email 'electron-ai-bot[bot]@users.noreply.github.com'
+          git -C "$dir" add -- "$dest"
+          if ! git -C "$dir" diff --cached --quiet; then
+            git -C "$dir" commit -m "chore(assets): verify screenshots for run $GITHUB_RUN_ID"
+          fi
+          for attempt in 1 2 3 4; do
+            if git -C "$dir" push origin HEAD:refs/heads/verify-assets; then break; fi
+            (( attempt < 4 )) || exit 1
+            git -C "$dir" pull --rebase origin verify-assets
+          done
+          {
+            for shot in "${shots[@]}"; do printf '| %s ' "${shot##*/}"; done; echo '|'
+            for shot in "${shots[@]}"; do printf '| --- '; done; echo '|'
+            for shot in "${shots[@]}"; do
+              name=$(jq -rn --arg name "${shot##*/}" '$name|@uri')
+              printf '| ![关键帧](https://github.com/%s/blob/verify-assets/%s/%s?raw=true) ' "$GITHUB_REPOSITORY" "$dest" "$name"
+            done; echo '|'
+          } > .verify-artifacts/pr_screenshots.md
+
+      - name: Build Rich Verification Report
+        if: ${{ !cancelled() && steps.guardrail.outcome == 'success' }}
+        env:
+          BASE_REF: origin/main
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_MODE: ${{ steps.branch.outputs.mode }}
+          ISSUE_NUM: ${{ github.event.issue.number || '' }}
+        run: node scripts/build-verify-report.mjs
 
       - name: Upload verification evidence
         if: always()
@@ -137,28 +206,74 @@ jobs:
         with:
           name: verify-${{ github.run_id }}
           path: .verify-artifacts/
+          include-hidden-files: true
           retention-days: 7
           if-no-files-found: warn
 
-      - name: Commit and create or update PR
+      - name: Push & Create or Update PR
+        if: steps.guardrail.outputs.changed == 'true' || steps.branch.outputs.mode == 'update'
         env:
           GH_TOKEN: ${{ steps.bot-token.outputs.token }}
           MODE: ${{ steps.branch.outputs.mode }}
-          BRANCH_NAME: ${{ steps.branch.outputs.name }}
+          BRANCH: ${{ steps.branch.outputs.name }}
           ISSUE_NUM: ${{ github.event.issue.number }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$(git status --porcelain)" ]]; then exit 0; fi
-          git add --all
-          git commit -m 'fix: apply verified Mini Notes task'
-          git push origin "HEAD:refs/heads/$BRANCH_NAME"
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          git push origin "HEAD:refs/heads/$BRANCH"
           if [[ "$MODE" == 'update' ]]; then
-            printf 'Updated this PR after local guardrails and verification passed.\n\nRun and artifacts: %s\n' "$run_url" > /tmp/pr_comment.md
-            gh pr comment "$ISSUE_NUM" --body-file /tmp/pr_comment.md
+            gh pr view "$ISSUE_NUM" --json body |
+              jq -r --rawfile report .verify-artifacts/pr_report.md '
+                .body | if contains("<!-- verify-report:start -->") and contains("<!-- verify-report:end -->")
+                then sub("(?m)<!-- verify-report:start -->.*?<!-- verify-report:end -->"; ($report | rtrimstr("\n")))
+                else . + "\n\n" + $report end' > /tmp/pr_body.md
+            gh pr edit "$ISSUE_NUM" --body-file /tmp/pr_body.md
+            gh pr comment "$ISSUE_NUM" --body-file .verify-artifacts/pr_report.md
           else
-            printf 'Minimal automated Mini Notes change.\n\n- [x] Protected-path and added-line guard\n- [x] Typecheck, ESLint, build, Electron smoke\n- [ ] Independent verify-pr holdout (required before merge)\n\n[Download verification artifacts](%s#artifacts)\n' "$run_url" > /tmp/pr_body.md
-            if [[ -n "$ISSUE_NUM" ]]; then printf '\nCloses #%s\n' "$ISSUE_NUM" >> /tmp/pr_body.md; fi
-            gh pr create --base main --head "$BRANCH_NAME" --title 'fix: verified Mini Notes improvement' --body-file /tmp/pr_body.md
+            gh pr create --base main --head "$BRANCH" --title "[AI] ${ISSUE_NUM:+#$ISSUE_NUM }Automated Fix" --body-file .verify-artifacts/pr_report.md
+            if [[ -n "$ISSUE_NUM" ]]; then gh issue edit "$ISSUE_NUM" --remove-label "ai-fix" || true; fi
           fi
+
+      - name: Report Rejection or Failure to Issue
+        if: failure() && github.event.issue.number != ''
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          GUARDRAIL_OUTCOME: ${{ steps.guardrail.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          if [ "$GUARDRAIL_OUTCOME" = "failure" ]; then
+            NEW_LABEL="ai-rejected"
+            REASON_TITLE="🚫 任务已被工程护栏拦截（未生成 PR）"
+            LOG_SNIPPET=$(tail -n 30 /tmp/guardrail.log 2>/dev/null || echo "未捕获到日志")
+            ADVICE="该需求可能触碰受保护规则、试图绕过 Lint/类型检查，或单次改动超过 300 行。请调整 Issue 描述、拆分任务，或在本地开发分支处理。"
+          elif [ "$VERIFY_OUTCOME" = "failure" ]; then
+            NEW_LABEL="ai-failed"
+            REASON_TITLE="⚠️ 自动修复未通过运行时验证门禁（未生成 PR）"
+            LOG_SNIPPET=$(tail -n 40 /tmp/verify.log 2>/dev/null || echo "未捕获到日志")
+            ADVICE="请点击下方链接下载失败截图与 Trace 定位根因，补充更具体的复现条件后重新贴上 \`ai-fix\` 标签。"
+          else
+            NEW_LABEL="ai-failed"
+            REASON_TITLE="❌ 自动化流水线执行异常"
+            LOG_SNIPPET="Agent 执行阶段超时或环境异常，请查看完整运行日志。"
+            ADVICE="请检查 DeepSeek API 额度或查看 Actions 运行日志。"
+          fi
+
+          # 1. 自动在 Issue（或 PR 评论区）给出明确交代
+          cat > /tmp/pr_failure.md <<EOF
+          ### ${REASON_TITLE}
+
+          \`\`\`text
+          ${LOG_SNIPPET}
+          \`\`\`
+
+          **建议下一步**：${ADVICE}
+          **完整日志与失败现场**：[查看本次 Actions 运行](${RUN_URL})
+          EOF
+          gh issue comment "$ISSUE_NUM" --body-file /tmp/pr_failure.md
+
+          # 2. 流转标签状态（避免 Issue 停留在 ai-fix 造成误解）
+          gh label create "$NEW_LABEL" 2>/dev/null || true
+          gh issue edit "$ISSUE_NUM" --remove-label "ai-fix" --add-label "$NEW_LABEL" || true

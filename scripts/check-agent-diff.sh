@@ -5,7 +5,7 @@ BASE_REF="${1:-origin/main}"
 git diff --no-renames --name-only -z "$BASE_REF"...HEAD |
   while IFS= read -r -d '' file; do
     case "$file" in
-      .github/*|eslint.config*|scripts/check-agent-diff.sh|tests/holdout/*|AGENTS.md)
+      .github/*|eslint.config*|scripts/*|tests/holdout/*|AGENTS.md)
         printf '%s\n' 'Guard failed: protected guardrails or holdout files were changed.' >&2
         exit 1
         ;;

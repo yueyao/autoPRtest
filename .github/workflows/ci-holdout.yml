@@ -27,9 +27,27 @@ jobs:
       - name: Verify protected diff, visible flow, and independent holdout
         env:
           ELECTRON_DISABLE_SANDBOX: "1"
+          BASE_REF: origin/${{ github.base_ref }}
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/check-agent-diff.sh "origin/${{ github.base_ref }}"
+          git restore --source="$BASE_REF" --worktree -- scripts/check-agent-diff.sh
+          bash scripts/check-agent-diff.sh "$BASE_REF"
           xvfb-run --auto-servernum timeout 300 pnpm run verify
           xvfb-run --auto-servernum timeout 300 pnpm run test:holdout
+      - name: Build Rich Verification Report
+        if: always()
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git restore --source="$BASE_REF" --worktree -- scripts/build-verify-report.mjs
+          node scripts/build-verify-report.mjs
+      - name: Upload Verification Evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: holdout-${{ github.run_id }}
+          path: .verify-artifacts/
+          include-hidden-files: true
+          retention-days: 7
