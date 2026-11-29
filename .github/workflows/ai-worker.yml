@@ -1,0 +1,164 @@
+name: AI Worker
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      task_prompt:
+        description: Task for the coding agent
+        required: true
+        type: string
+
+concurrency:
+  group: ai-worker-${{ github.event.issue.number || github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ai-worker:
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' &&
+       github.event.sender.login == github.repository_owner &&
+       !github.event.issue.pull_request && github.event.label.name == 'ai-fix') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.issue.pull_request && startsWith(github.event.comment.body, '/ai-fix'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Issue a short-lived bot token
+        id: bot-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.bot-token.outputs.token }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+
+      - name: Prepare branch
+        id: branch
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'electron-ai-bot[bot]'
+          git config user.email 'electron-ai-bot[bot]@users.noreply.github.com'
+          if [[ "$EVENT_NAME" == 'issue_comment' ]]; then
+            pr_data=$(gh pr view "$ISSUE_NUM" --json headRefName,headRepository,headRepositoryOwner)
+            branch=$(jq -r '.headRefName' <<< "$pr_data")
+            head_repo=$(jq -r '.headRepositoryOwner.login + "/" + .headRepository.name' <<< "$pr_data")
+            if [[ "$head_repo" != "$GITHUB_REPOSITORY" ]]; then
+              printf '%s\n' 'Updating fork PRs is not supported by this repository-scoped bot.' >&2
+              exit 1
+            fi
+            git fetch origin "$branch"
+            git checkout -B "$branch" "origin/$branch"
+            printf 'mode=update\n' >> "$GITHUB_OUTPUT"
+          else
+            branch="ai/task-${ISSUE_NUM:-nightly}-${GITHUB_RUN_ID}"
+            git checkout -b "$branch" origin/main
+            printf 'mode=create\n' >> "$GITHUB_OUTPUT"
+          fi
+          printf 'name=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+          # A PR update must install the dependencies from its own branch.
+          pnpm install --frozen-lockfile
+
+      - name: Run coding agent
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TASK_PROMPT: ${{ inputs.task_prompt }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          ANTHROPIC_BASE_URL: "https://api.deepseek.com/anthropic"
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.DEEPSEEK_API_KEY }}
+          ANTHROPIC_MODEL: "deepseek-v4-pro"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "deepseek-v4-pro"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "deepseek-v4-pro"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "deepseek-flash"
+          CLAUDE_CODE_SUBAGENT_MODEL: "deepseek-flash"
+          ELECTRON_DISABLE_SANDBOX: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'Read AGENTS.md. Make one minimal change with at most 300 added lines. Run the required verification. Do not alter guardrails or holdout tests.' > /tmp/agent_task.txt
+          case "$EVENT_NAME" in
+            workflow_dispatch) printf '\nTask:\n%s\n' "$TASK_PROMPT" >> /tmp/agent_task.txt ;;
+            issue_comment) printf '\nPR:\n%s\n%s\nComment:\n%s\n' "$ISSUE_TITLE" "$ISSUE_BODY" "$COMMENT_BODY" >> /tmp/agent_task.txt ;;
+            issues) printf '\nIssue:\n%s\n%s\n' "$ISSUE_TITLE" "$ISSUE_BODY" >> /tmp/agent_task.txt ;;
+            schedule) printf '\n%s\n' 'Inspect Mini Notes and fix one small, demonstrable defect. If no defect is found, leave the working tree unchanged.' >> /tmp/agent_task.txt ;;
+          esac
+          npx -y @anthropic-ai/claude-code -p "$(cat /tmp/agent_task.txt)" --max-turns 20 --allowedTools "Read,Edit,Write,Bash(pnpm *),Bash(xvfb-run *),Bash(git diff*),Bash(git status*)"
+
+      - name: Independently verify the agent diff and application
+        env:
+          ELECTRON_DISABLE_SANDBOX: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Check the on-disk guard against the trusted base before executing it.
+          git diff --exit-code origin/main -- .github 'eslint.config*' scripts/check-agent-diff.sh tests/holdout AGENTS.md
+          # The mandated triple-dot guard only sees commits, so include pending edits.
+          verification_base=$(git rev-parse HEAD)
+          trap 'git reset --soft "$verification_base"' EXIT
+          git add --all
+          git commit --allow-empty -m 'chore: temporary verification snapshot'
+          bash scripts/check-agent-diff.sh origin/main
+          xvfb-run --auto-servernum timeout 300 pnpm run verify
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ github.run_id }}
+          path: .verify-artifacts/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Commit and create or update PR
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          MODE: ${{ steps.branch.outputs.mode }}
+          BRANCH_NAME: ${{ steps.branch.outputs.name }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$(git status --porcelain)" ]]; then exit 0; fi
+          git add --all
+          git commit -m 'fix: apply verified Mini Notes task'
+          git push origin "HEAD:refs/heads/$BRANCH_NAME"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [[ "$MODE" == 'update' ]]; then
+            printf 'Updated this PR after local guardrails and verification passed.\n\nRun and artifacts: %s\n' "$run_url" > /tmp/pr_comment.md
+            gh pr comment "$ISSUE_NUM" --body-file /tmp/pr_comment.md
+          else
+            printf 'Minimal automated Mini Notes change.\n\n- [x] Protected-path and added-line guard\n- [x] Typecheck, ESLint, build, Electron smoke\n- [ ] Independent verify-pr holdout (required before merge)\n\n[Download verification artifacts](%s#artifacts)\n' "$run_url" > /tmp/pr_body.md
+            if [[ -n "$ISSUE_NUM" ]]; then printf '\nCloses #%s\n' "$ISSUE_NUM" >> /tmp/pr_body.md; fi
+            gh pr create --base main --head "$BRANCH_NAME" --title 'fix: verified Mini Notes improvement' --body-file /tmp/pr_body.md
+          fi

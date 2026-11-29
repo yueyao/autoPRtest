@@ -1,0 +1,7 @@
+{
+  "note-create": {
+    "description": "通过强类型 IPC 创建内存笔记，并在列表中显示标题。",
+    "testIds": ["app-version", "note-title-input", "create-note-btn", "note-list"],
+    "tests": ["tests/verify.spec.ts"]
+  }
+}

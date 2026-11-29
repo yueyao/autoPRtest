@@ -1,4 +1,7 @@
 # Logs
+dist/
+.verify-artifacts/
+test-results/
 logs
 *.log
 npm-debug.log*

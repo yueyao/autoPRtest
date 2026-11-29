@@ -1,0 +1,34 @@
+{
+  "name": "mini-notes-guardrails",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal Electron IPC and deterministic AI delivery experiment",
+  "main": "dist/main/index.js",
+  "packageManager": "pnpm@9.15.9",
+  "engines": { "node": ">=22.12.0", "pnpm": ">=9 <10" },
+  "scripts": {
+    "start": "electron .",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
+    "lint": "eslint src tests --report-unused-disable-directives --max-warnings=0",
+    "build": "tsc -p tsconfig.main.json && vite build",
+    "test:smoke": "playwright test tests/verify.spec.ts",
+    "test:holdout": "playwright test tests/holdout",
+    "verify": "pnpm run typecheck && pnpm run lint && pnpm run build && pnpm run test:smoke"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0",
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "electron": "^40.0.0",
+    "eslint": "^9.39.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.0",
+    "vite": "^7.3.8"
+  }
+}
